@@ -504,11 +504,27 @@ cmake "${CMAKE_ARGS[@]}" "${SRCDIR}/llvm"
 echo "Building with ${PARALLEL_JOBS} parallel jobs (memory limit: ${MEMORY_LIMIT_MB} MB)..."
 
 if command -v systemd-run &> /dev/null && systemd-run --user --scope true &> /dev/null; then
-    # Use systemd-run for memory limiting (more reliable)
-    systemd-run --user --scope -p MemoryMax="${MEMORY_LIMIT_MB}M" \
+    # systemd-run cgroup limiting (more reliable than ulimit).
+    # MemoryHigh throttles + reclaims -> the build SLOWS under pressure instead of being
+    # OOM-killed; MemoryMax stays as a hard backstop for a true runaway.
+    MEMORY_HIGH_MB=$(( MEMORY_LIMIT_MB * 80 / 100 ))
+
+    # These bind only where the memory controller is delegated to the user slice. On some
+    # distros (e.g. SLES 15.x) a --user scope has no memory.* and the limit is silently a
+    # no-op, so warn if that's the case here.
+    probe=$(systemd-run --user --scope -q -p MemoryMax=64M -- \
+            sh -c 'cg=$(awk -F: "{print \$3}" /proc/self/cgroup); cat /sys/fs/cgroup$cg/memory.max 2>/dev/null')
+    if [ "$probe" != "67108864" ]; then
+        echo "Warning: user-scope cgroup memory limits are not enforced on this host"
+        echo "         (memory controller not delegated); the ${MEMORY_LIMIT_MB} MB limit will not bind."
+    fi
+
+    systemd-run --user --scope \
+        -p MemoryHigh="${MEMORY_HIGH_MB}M" \
+        -p MemoryMax="${MEMORY_LIMIT_MB}M" \
         ninja -j "${PARALLEL_JOBS}"
 else
-    # Fall back to ulimit (virtual memory limit, less precise)
+    # Fall back to ulimit (virtual-address-space limit, a poor proxy for build RSS).
     MEMORY_LIMIT_KB=$((MEMORY_LIMIT_MB * 1024))
     (
         ulimit -v ${MEMORY_LIMIT_KB} 2>/dev/null || echo "Warning: Could not set memory limit with ulimit"

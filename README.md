@@ -1,88 +1,269 @@
-# Flang Builder
+# flang-builder
 
-A robust Bash script to build the LLVM Flang compiler and runtime from source.
+A self-contained Bash script for building the [LLVM Flang](https://flang.llvm.org/)
+Fortran compiler and its runtime (Flang-RT) from source.
+
+The script follows the upstream
+[Getting Started](https://flang.llvm.org/docs/GettingStarted.html) guide and
+builds Flang **in-tree** with a bootstrapped **Flang-RT** for the host target
+processor. It auto-detects your toolchain (compilers, linker, `ccache`,
+`libquadmath`), applies sensible defaults, and exposes a rich set of options for
+customizing the build.
+
+## Table of contents
+
+- [Features](#features)
+- [Prerequisites](#prerequisites)
+- [Quick start](#quick-start)
+- [Directory layout](#directory-layout)
+- [Usage](#usage)
+  - [Options](#options)
+  - [Environment variables](#environment-variables)
+- [Common workflows](#common-workflows)
+- [Build configuration details](#build-configuration-details)
+  - [Toolchain auto-detection](#toolchain-auto-detection)
+  - [REAL(16) / libquadmath support](#real16--libquadmath-support)
+  - [OpenMP offload](#openmp-offload)
+  - [Memory limiting](#memory-limiting)
+- [Running tests](#running-tests)
+- [Using the built compiler](#using-the-built-compiler)
+- [Troubleshooting](#troubleshooting)
 
 ## Features
 
-*   **Automated Dependency Detection**: Detects available C/C++ compilers (Clang/GCC), linkers (LLD/LD), and ccache.
-*   **Resource Management**: Automatically calculates optimal parallel jobs and sets memory limits to prevent OOM kills (uses `systemd-run` if available, falls back to `ulimit`).
-*   **OpenMP Offload Support**: Optional configuration for building with OpenMP offload support for NVIDIA and AMD GPUs.
-*   **Flexible Configuration**: customizable install paths, build types, and CMake arguments.
+- **One-command build** of `clang`, `mlir`, `flang`, `lld`, and
+  `clang-tools-extra`, plus the `compiler-rt`, `flang-rt`, and `openmp`
+  runtimes.
+- **Automatic toolchain detection** for the C/C++ compilers, linker (`lld`
+  preferred), `ccache`, and `libquadmath`.
+- **Sensible parallelism defaults** — `min(max(nproc/4, 1), 64)` jobs.
+- **Memory-limited builds** via `systemd-run` (preferred) or `ulimit` to avoid
+  out-of-memory failures on large parallel builds.
+- **Flexible staging** — clone/update sources, clean, build-only, install-only,
+  or test-only modes.
+- **Escape hatch** — pass arbitrary extra CMake arguments with `--cmake-args`
+  and preview the full command with `--print-cmake-command`.
 
 ## Prerequisites
 
-Before running the script, ensure the following are installed:
+The following tools should be available on your `PATH`:
 
-*   **CMake** (Required)
-*   **Ninja** (Required)
-*   **C/C++ Compiler**: `clang`/`clang++` (Recommended) or `gcc`/`g++`
-*   **Linker**: `lld` (Recommended) or `ld`
-*   **Git** (For cloning/updating sources)
-*   **ccache** (Optional, recommended for faster rebuilds)
-*   **libquadmath** (Optional, required for full REAL(16) support)
+| Tool | Required | Notes |
+| --- | --- | --- |
+| `git` | Yes | Needed for `--clone`. |
+| `cmake` | Yes | Used to configure the build. |
+| `ninja` | Yes | Build and install driver. |
+| `clang` / `clang++` | Recommended | Auto-detected first; `gcc`/`g++` are used as a fallback (with a warning — `compiler-rt` builds best with clang). |
+| `lld` (`ld.lld`) | Recommended | Faster linking; falls back to `ld` with a prompt. |
+| `ccache` | Optional | Enabled automatically when present. |
+| `libquadmath` + `quadmath.h` | Optional | Required for full `REAL(16)` math intrinsic support. |
 
-### OpenMP Offload Requirements
+## Quick start
 
-To build with OpenMP offload support (`--openmp-offload`), you must have the following preinstalled on your host:
+```bash
+# Clone the LLVM sources and build Flang into ./install
+./flang-builder.sh --clone
 
-*   **NVIDIA CUDA Toolkit**: For NVPTX targets.
-*   **AMD ROCm Toolkit**: For AMDGPU targets.
+# Or, if llvm-project is already present under the root directory:
+./flang-builder.sh
+```
 
-> **Warning:** Building OpenMP offload support is **experimental**. It may cause compiler errors or configuration issues depending on your host environment.
+Running the script with **no arguments** performs a full clone-free build using
+default settings. You will always be shown the resolved configuration and asked
+to confirm before the build starts (unless you pass `-y`/`--yes`).
+
+## Directory layout
+
+By default the script uses the **current working directory** as the root and
+expects/creates the following structure:
+
+```
+<root>/                 # ROOTDIR (defaults to $PWD, override with -r/--root)
+├── llvm-project/       # SRCDIR   — LLVM sources (cloned with --clone)
+├── build/              # BUILDDIR — CMake/Ninja build tree
+└── install/            # INSTALLDIR — install prefix (override with -i/--install)
+```
+
+> **Tip:** Run the script from the directory that contains (or should contain)
+> `llvm-project`, or point it at a different location with `--root`.
 
 ## Usage
 
-```bash
-./build-flang.sh [OPTIONS]
+```
+./flang-builder.sh [OPTIONS]
 ```
 
 ### Options
 
-| Option | Description | Default |
-|--------|-------------|---------|
-| `-h, --help` | Show help message | |
-| `-j, --jobs NUM` | Number of parallel build jobs | `min(nproc/4, 64)` |
-| `-t, --type TYPE` | Build type (Release, Debug, RelWithDebInfo) | `Release` |
-| `-r, --root DIR` | Root directory for build | Current directory |
-| `-i, --install DIR` | Installation directory | `<root>/install` |
-| `-m, --memory MB` | Memory limit in MB | Half of system RAM |
-| `-c, --clean` | Clean build directories before building | Off |
-| `--clone` | Clone or update the `llvm-project` repository | Off |
-| `--no-assertions` | Disable LLVM assertions | On |
-| `--no-werror` | Disable treating warnings as errors | On |
-| `--no-real16` | Disable REAL(16) support | On |
-| `--openmp-offload` | Enable OpenMP offload support | Off |
-| `--targets LIST` | Semicolon-separated list of LLVM targets | `host` |
-| `--cmake-args "ARGS"` | Additional CMake arguments | |
-| `--print-cmake-command` | Print CMake command without executing | Off |
-| `--test` | Run tests after build | Off |
-| `--install-only` | Only run install step (skips build) | Off |
-| `--build-only` | Only run build step (skips install) | Off |
-| `-y, --yes` | Assume yes to all prompts | Off |
+| Option | Description |
+| --- | --- |
+| `-h`, `--help` | Show the built-in help message and exit. |
+| `-j`, `--jobs NUM` | Number of parallel build jobs (default: `min(max(nproc/4, 1), 64)`). Also sets the test thread count for `--test-only`. |
+| `-t`, `--type TYPE` | Build type: `Release`, `Debug`, `RelWithDebInfo` (default: `Release`). |
+| `-r`, `--root DIR` | Root directory for the build (default: current directory). |
+| `-i`, `--install DIR` | Installation directory (default: `<root>/install`). |
+| `-m`, `--memory MB` | Memory limit in MB (default: half of available RAM). |
+| `-c`, `--clean` | Remove the build and install directories before building. |
+| `--clone` | Clone (or `git pull --rebase` to update) the `llvm-project` repository. |
+| `--no-assertions` | Disable LLVM assertions (enabled by default). |
+| `--no-werror` | Do not treat warnings as errors (`FLANG_ENABLE_WERROR=OFF`). |
+| `--no-real16` | Disable `REAL(16)` support. |
+| `--openmp-offload` | Enable OpenMP offload (NVPTX + AMDGPU) runtimes and targets. |
+| `--targets TARGETS` | Semicolon-separated LLVM targets to build (default: `host`), e.g. `--targets "X86;NVPTX"`. |
+| `--cmake-args "ARGS"` | Extra CMake arguments appended last, so they can override script defaults, e.g. `--cmake-args "-DLLVM_ENABLE_LTO=Thin"`. |
+| `--print-cmake-command` | Print the full CMake command before running and prompt to continue. |
+| `--test` | Run the test suite after building/installing. |
+| `--test-only` | Only run the tests (skips build and install); requires an existing build. |
+| `--install-only` | Only run the install step (assumes the build is complete). |
+| `--build-only` | Only build (skip install). |
+| `-y`, `--yes` | Assume "yes" for all confirmation prompts. |
 
-### Examples
+### Environment variables
 
-**Basic Build:**
-Clone the repository and build Release version:
+These override the corresponding defaults (command-line flags take precedence
+where both apply):
+
+| Variable | Equivalent | Description |
+| --- | --- | --- |
+| `BUILD_TYPE` | `--type` | CMake build type. |
+| `PARALLEL_JOBS` | `--jobs` | Number of parallel build jobs. |
+| `ROOTDIR` | `--root` | Root directory. |
+| `INSTALLDIR` | `--install` | Install prefix. |
+| `MEMORY_LIMIT_MB` | `--memory` | Build memory limit in MB. |
+| `CC` | — | C compiler (overrides auto-detection). |
+| `CXX` | — | C++ compiler (overrides auto-detection). |
+| `ENABLE_ASSERTIONS` | `--no-assertions` | `ON`/`OFF`. |
+| `ENABLE_WERROR` | `--no-werror` | `ON`/`OFF`. |
+| `ENABLE_REAL16` | `--no-real16` | `ON`/`OFF`. |
+| `ENABLE_OPENMP_OFFLOAD` | `--openmp-offload` | `ON`/`OFF`. |
+
+## Common workflows
+
+**Full build with 8 jobs, Release, installing to `/opt/flang`:**
+
 ```bash
-./build-flang.sh --clone
+./flang-builder.sh --clone --jobs 8 --type Release --install /opt/flang
 ```
 
-**Custom Install Path & Jobs:**
+**Clean rebuild:**
+
 ```bash
-./build-flang.sh -j 16 --install /opt/flang-18
+./flang-builder.sh --clean
 ```
 
-**Debug Build with Specific Targets:**
+**Build only (defer install):**
+
 ```bash
-./build-flang.sh --type Debug --targets "X86;NVPTX"
+./flang-builder.sh --build-only
+# later:
+cd build && ninja install
 ```
 
-**OpenMP Offload Build:**
+**Install a previously completed build:**
+
 ```bash
-./build-flang.sh --openmp-offload
+./flang-builder.sh --install-only
 ```
 
-## Documentation
+**Debug build with assertions and no Werror:**
 
-For detailed information about the Flang building process, please refer to the [official Flang documentation](https://flang.llvm.org/docs/GettingStarted.html).
+```bash
+./flang-builder.sh --type Debug --no-werror
+```
+
+**Preview the CMake command without committing to the build:**
+
+```bash
+./flang-builder.sh --print-cmake-command
+```
+
+**Pass through extra CMake flags:**
+
+```bash
+./flang-builder.sh --cmake-args "-DLLVM_ENABLE_LTO=Thin -DCMAKE_VERBOSE_MAKEFILE=ON"
+```
+
+## Build configuration details
+
+The script configures CMake with a Ninja generator and, among others, the
+following defaults:
+
+- `LLVM_ENABLE_PROJECTS = clang;mlir;flang;lld;clang-tools-extra`
+- `LLVM_ENABLE_RUNTIMES = compiler-rt;flang-rt;openmp`
+- `CMAKE_CXX_STANDARD = 17`
+- `LLVM_OPTIMIZED_TABLEGEN = ON`
+- `LLVM_LINK_LLVM_DYLIB = ON`, `LLVM_BUILD_LLVM_DYLIB = ON`
+- `CMAKE_EXPORT_COMPILE_COMMANDS = ON`
+- Assertions and `FLANG_ENABLE_WERROR` enabled by default.
+
+### Toolchain auto-detection
+
+- **Compilers:** Prefers `clang`/`clang++`; falls back to `gcc`/`g++` with a
+  warning and confirmation prompt. Override with `CC`/`CXX`.
+- **Linker:** Prefers `lld` (`ld.lld`); falls back to `ld` after a prompt.
+- **ccache:** Enabled automatically when found (`LLVM_CCACHE_BUILD=ON`).
+
+### REAL(16) / libquadmath support
+
+When `REAL(16)` support is enabled (the default), the script probes for
+`quadmath.h` and attempts to compile a small test program against
+`libquadmath`. If found, it sets
+`-DFLANG_RUNTIME_F128_MATH_LIB=libquadmath`. If not found, it warns and offers to
+continue with limited `REAL(16)` support. Disable entirely with `--no-real16`.
+
+### OpenMP offload
+
+`--openmp-offload` switches on GPU offload runtimes and targets:
+
+- Runtimes: `compiler-rt;flang-rt;openmp;offload`
+- Targets: `host;NVPTX;AMDGPU`
+- Device architectures: `sm_70;sm_80;sm_90;gfx906;gfx908;gfx90a;gfx942`
+
+### Memory limiting
+
+Large parallel builds can exhaust RAM. The script limits memory using:
+
+1. `systemd-run --user --scope -p MemoryMax=<MB>M` when available (preferred), or
+2. `ulimit -v` as a fallback (virtual-memory limit, less precise).
+
+The default limit is half of the machine's total RAM; override with
+`-m`/`--memory` or `MEMORY_LIMIT_MB`.
+
+## Running tests
+
+Tests are driven by Ninja targets `check-flang` and `check-flang-rt`.
+
+```bash
+# Build and then run the tests
+./flang-builder.sh --test
+
+# Run only the tests against an existing build, with 16 test threads
+./flang-builder.sh --test-only --jobs 16
+
+# Or invoke Ninja directly
+cd build && ninja check-flang check-flang-rt
+```
+
+## Using the built compiler
+
+After a successful install, add the install `bin` directory to your `PATH`:
+
+```bash
+export PATH="<install-dir>/bin:$PATH"
+flang --version
+```
+
+Replace `<install-dir>` with your install prefix (default: `<root>/install`).
+
+## Troubleshooting
+
+- **`Source directory ... does not exist`** — Run with `--clone` to fetch
+  `llvm-project`, or point `--root` at the directory that contains it.
+- **`Build directory ... does not exist` (with `--test-only`)** — Build the
+  project before running tests.
+- **`compiler-rt` build issues with GCC** — Install `clang`/`clang++`; the
+  script prefers them and warns when only GCC is available.
+- **Out-of-memory during linking/build** — Lower `-j`/`--jobs` and/or reduce
+  the memory limit with `-m`/`--memory`.
+- **`libquadmath not found`** — Install the development package (e.g.
+  `libquadmath-devel`/`gcc-*-quadmath`) or build with `--no-real16`.

@@ -70,6 +70,8 @@ Options:
                             Example: --cmake-args "-DLLVM_ENABLE_LTO=ON -DCMAKE_VERBOSE_MAKEFILE=ON"
     --print-cmake-command   Print the complete CMake command that will be executed
     --test                  Run tests after build
+    --test-only             Run only the tests, then exit (skips build and install).
+                            Use -j/--jobs to set the number of test threads.
     --install-only          Only run install step (assumes build is complete)
     --build-only            Only run build step (skip install)
     -y, --yes               Assume yes to all confirmation prompts
@@ -209,12 +211,20 @@ check_libquadmath() {
     
     # Find quadmath.h location
     QUADMATH_INCLUDE=""
-    for dir in /usr/include /usr/local/include /usr/lib/gcc/*/*/include; do
-        if [[ -f "${dir}/quadmath.h" ]]; then
-            QUADMATH_INCLUDE="${dir}"
-            break
-        fi
-    done
+
+    # Use find to locate quadmath.h in standard directories
+    # Only searching in typical library locations to avoid long scan times
+    local found_file=""
+    found_file=$(find /usr/include /usr/local/include /usr/lib /usr/lib64 -name "quadmath.h" -print -quit 2>/dev/null)
+
+    if [[ -z "${found_file}" ]]; then
+        # Check GCC specific directories (including lib64) if not found in standard paths
+        found_file=$(find /usr/lib/gcc /usr/lib64/gcc -name "quadmath.h" -print -quit 2>/dev/null)
+    fi
+
+    if [[ -n "${found_file}" ]]; then
+        QUADMATH_INCLUDE=$(dirname "${found_file}")
+    fi
     
     # Try to compile a test program that uses libquadmath
     local test_flags="-lquadmath"
@@ -249,6 +259,7 @@ int main() { __float128 x = 1.0Q; return 0; }" | \
 CLEAN_BUILD=0
 DO_CLONE=0
 RUN_TESTS=0
+TEST_ONLY=0
 INSTALL_ONLY=0
 BUILD_ONLY=0
 ASSUME_YES=0
@@ -277,6 +288,7 @@ while [[ "$#" -gt 0 ]]; do
         --cmake-args) EXTRA_CMAKE_ARGS+=($2); shift ;;
         --print-cmake-command) PRINT_CMAKE_CMD=1 ;;
         --test) RUN_TESTS=1 ;;
+        --test-only) TEST_ONLY=1 ;;
         --install-only) INSTALL_ONLY=1 ;;
         --build-only) BUILD_ONLY=1 ;;
         -y|--yes) ASSUME_YES=1 ;;
@@ -289,6 +301,20 @@ done
 SRCDIR="${ROOTDIR}/llvm-project"
 BUILDDIR="${ROOTDIR}/build"
 INSTALLDIR="${INSTALLDIR:-${ROOTDIR}/install}"
+
+# Handle test-only mode: run only the test suite, then exit (skips build/install).
+# The number of test threads is controlled by -j/--jobs (PARALLEL_JOBS).
+if [[ "${TEST_ONLY}" -eq 1 ]]; then
+    if [[ ! -d "${BUILDDIR}" ]]; then
+        echo "Error: Build directory ${BUILDDIR} does not exist."
+        echo "Build the project before running tests with --test-only."
+        exit 1
+    fi
+    echo "Running tests only with ${PARALLEL_JOBS} parallel jobs..."
+    cd "${BUILDDIR}"
+    ninja check-flang check-flang-rt -j "${PARALLEL_JOBS}"
+    exit $?
+fi
 
 # Build LLVM targets list
 if [[ -z "${LLVM_TARGETS}" ]]; then
@@ -490,12 +516,6 @@ else
     )
 fi
 
-# Run tests if requested
-if [[ "${RUN_TESTS}" -eq 1 ]]; then
-    echo "Running Flang tests..."
-    ninja check-flang check-flang-rt
-fi
-
 # Handle build-only mode
 if [[ "${BUILD_ONLY}" -eq 1 ]]; then
     echo "=============================================="
@@ -504,6 +524,12 @@ if [[ "${BUILD_ONLY}" -eq 1 ]]; then
     echo "To install later:"
     echo "  cd ${BUILDDIR} && ninja install"
     echo "=============================================="
+    # Run tests last so the result summary is not lost in later output.
+    if [[ "${RUN_TESTS}" -eq 1 ]]; then
+        echo ""
+        echo "Running Flang tests..."
+        ninja check-flang check-flang-rt
+    fi
     exit 0
 fi
 
@@ -521,7 +547,22 @@ echo "Flang installed to: ${INSTALLDIR}"
 echo ""
 echo "To use Flang, add to your PATH:"
 echo "  export PATH=\"${INSTALLDIR}/bin:\$PATH\""
-echo ""
-echo "To run tests later:"
-echo "  cd ${BUILDDIR} && ninja check-flang check-flang-rt"
+
+# Only hint at running tests when they were not already run this invocation.
+# container-build.sh sets FLANG_SUPPRESS_TEST_HINT so it can print its own
+# wrapper-appropriate hint instead of pointing users at flang-builder.sh.
+if [[ "${RUN_TESTS}" -eq 0 ]] && [[ -z "${FLANG_SUPPRESS_TEST_HINT}" ]]; then
+    echo ""
+    echo "To run tests later:"
+    echo "  $(basename "$0") --test-only"
+    echo "  (or run directly: cd ${BUILDDIR} && ninja check-flang check-flang-rt)"
+fi
 echo "=============================================="
+
+# Run tests last so the result summary is the final output and not lost
+# amongst the install and build-complete messages above.
+if [[ "${RUN_TESTS}" -eq 1 ]]; then
+    echo ""
+    echo "Running Flang tests..."
+    ninja check-flang check-flang-rt
+fi

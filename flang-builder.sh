@@ -511,12 +511,16 @@ if command -v systemd-run &> /dev/null && systemd-run --user --scope true &> /de
 
     # These bind only where the memory controller is delegated to the user slice. On some
     # distros (e.g. SLES 15.x) a --user scope has no memory.* and the limit is silently a
-    # no-op, so warn if that's the case here.
-    probe=$(systemd-run --user --scope -q -p MemoryMax=64M -- \
-            sh -c 'cg=$(awk -F: "{print \$3}" /proc/self/cgroup); cat /sys/fs/cgroup$cg/memory.max 2>/dev/null')
-    if [ "$probe" != "67108864" ]; then
-        echo "Warning: user-scope cgroup memory limits are not enforced on this host"
-        echo "         (memory controller not delegated); the ${MEMORY_LIMIT_MB} MB limit will not bind."
+    # no-op, so warn if that's the case here. Only meaningful on cgroup v2 (unified
+    # hierarchy): MemoryHigh/memory.max don't exist under v1, whose /proc/self/cgroup has
+    # one line per controller and would break the single-path probe below.
+    if [[ -e /sys/fs/cgroup/cgroup.controllers ]]; then
+        probe=$(systemd-run --user --scope -q -p MemoryMax=64M -- \
+                sh -c 'cg=$(awk -F: "{print \$3}" /proc/self/cgroup); cat /sys/fs/cgroup$cg/memory.max 2>/dev/null' 2>/dev/null)
+        if [[ "$probe" != "67108864" ]]; then
+            echo "Warning: user-scope cgroup memory limits are not enforced on this host"
+            echo "         (memory controller not delegated); the ${MEMORY_LIMIT_MB} MB limit will not bind."
+        fi
     fi
 
     systemd-run --user --scope \

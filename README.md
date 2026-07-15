@@ -37,8 +37,9 @@ customizing the build.
 - **Automatic toolchain detection** for the C/C++ compilers, linker (`lld`
   preferred), `ccache`, and `libquadmath`.
 - **Sensible parallelism defaults** — `min(max(nproc/4, 1), 64)` jobs.
-- **Memory-limited builds** via `systemd-run` (preferred) or `ulimit` to avoid
-  out-of-memory failures on large parallel builds.
+- **Memory-limited builds** via `systemd-run` (a soft `MemoryHigh` throttle plus a
+  hard `MemoryMax` backstop) or a `ulimit` fallback, so large parallel builds slow
+  under pressure instead of being OOM-killed.
 - **Flexible staging** — clone/update sources, clean, build-only, install-only,
   or test-only modes.
 - **Escape hatch** — pass arbitrary extra CMake arguments with `--cmake-args`
@@ -221,10 +222,18 @@ continue with limited `REAL(16)` support. Disable entirely with `--no-real16`.
 
 ### Memory limiting
 
-Large parallel builds can exhaust RAM. The script limits memory using:
+Large parallel builds can exhaust RAM. When `systemd-run --user` is available
+(preferred), the build runs in a transient scope with two cgroup limits:
 
-1. `systemd-run --user --scope -p MemoryMax=<MB>M` when available (preferred), or
-2. `ulimit -v` as a fallback (virtual-memory limit, less precise).
+1. `-p MemoryHigh=<80% of limit>M` — a soft throttle. Past it, the kernel reclaims
+   and slows the build rather than OOM-killing it.
+2. `-p MemoryMax=<limit>M` — a hard backstop for a true runaway.
+
+These bind only where the memory controller is delegated to the user slice
+(cgroup v2). Where it is not (e.g. some SLES 15.x setups), the script prints a
+warning that the limit will not be enforced. When `systemd-run` is unavailable it
+falls back to `ulimit -v`, which caps virtual address space (a loose proxy for
+build RSS).
 
 The default limit is half of the machine's total RAM; override with
 `-m`/`--memory` or `MEMORY_LIMIT_MB`.
